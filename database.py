@@ -9,6 +9,7 @@ from pymysql.cursors import DictCursor
 from config import settings
 
 ALLOWED_STATUSES = {"draft", "new", "submitted", "in_work", "done", "canceled"}
+DELIVERY_RETRYABLE_STATUSES = {"pending", "retry", "in_progress"}
 
 
 class DatabaseError(Exception):
@@ -52,6 +53,76 @@ def db_cursor():
 def init_db_if_needed() -> None:
     with db_cursor() as (_, cur):
         cur.execute("SELECT 1")
+    run_migrations()
+
+
+def run_migrations() -> None:
+    with db_cursor() as (_, cur):
+        # Orders delivery columns
+        cur.execute(
+            """
+            ALTER TABLE orders
+            ADD COLUMN IF NOT EXISTS telegram_delivery_status VARCHAR(32) NOT NULL DEFAULT 'pending' AFTER order_payload,
+            ADD COLUMN IF NOT EXISTS telegram_text_sent TINYINT(1) NOT NULL DEFAULT 0 AFTER telegram_delivery_status,
+            ADD COLUMN IF NOT EXISTS telegram_files_total INT NOT NULL DEFAULT 0 AFTER telegram_text_sent,
+            ADD COLUMN IF NOT EXISTS telegram_files_sent INT NOT NULL DEFAULT 0 AFTER telegram_files_total,
+            ADD COLUMN IF NOT EXISTS telegram_delivery_attempts INT NOT NULL DEFAULT 0 AFTER telegram_files_sent,
+            ADD COLUMN IF NOT EXISTS telegram_last_attempt_at DATETIME NULL AFTER telegram_delivery_attempts,
+            ADD COLUMN IF NOT EXISTS telegram_next_attempt_at DATETIME NULL AFTER telegram_last_attempt_at,
+            ADD COLUMN IF NOT EXISTS telegram_last_error TEXT NULL AFTER telegram_next_attempt_at,
+            ADD COLUMN IF NOT EXISTS telegram_delivered_at DATETIME NULL AFTER telegram_last_error,
+            ADD COLUMN IF NOT EXISTS telegram_chat_id_used VARCHAR(255) NULL AFTER telegram_delivered_at,
+            ADD COLUMN IF NOT EXISTS telegram_summary_message_id BIGINT NULL AFTER telegram_chat_id_used,
+            ADD KEY IF NOT EXISTS idx_orders_tg_delivery (telegram_delivery_status, telegram_next_attempt_at)
+            """
+        )
+
+        # Keep legacy/new order_files columns aligned
+        cur.execute("ALTER TABLE order_files ADD COLUMN IF NOT EXISTS file_name VARCHAR(255) NULL")
+        cur.execute("ALTER TABLE order_files ADD COLUMN IF NOT EXISTS file_type VARCHAR(255) NULL")
+        cur.execute(
+            """
+            UPDATE order_files
+            SET file_name = COALESCE(file_name, original_name),
+                file_type = COALESCE(file_type, mime_type)
+            WHERE file_name IS NULL OR file_type IS NULL
+            """
+        )
+
+        # Per-file delivery table
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS order_file_delivery (
+              id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+              order_id BIGINT UNSIGNED NOT NULL,
+              order_file_id BIGINT UNSIGNED NOT NULL,
+              telegram_sent TINYINT(1) NOT NULL DEFAULT 0,
+              telegram_message_id BIGINT NULL,
+              delivery_attempts INT NOT NULL DEFAULT 0,
+              last_attempt_at DATETIME NULL,
+              next_attempt_at DATETIME NULL,
+              last_error TEXT NULL,
+              delivered_at DATETIME NULL,
+              created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+              PRIMARY KEY (id),
+              UNIQUE KEY uniq_order_file_delivery_file (order_file_id),
+              KEY idx_order_file_delivery_order (order_id, telegram_sent, next_attempt_at),
+              CONSTRAINT fk_order_file_delivery_order FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE,
+              CONSTRAINT fk_order_file_delivery_file FOREIGN KEY (order_file_id) REFERENCES order_files(id) ON DELETE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """
+        )
+
+        cur.execute(
+            """
+            INSERT INTO order_file_delivery (order_id, order_file_id, telegram_sent, next_attempt_at)
+            SELECT ofi.order_id, ofi.id, 0, NOW()
+            FROM order_files ofi
+            LEFT JOIN order_file_delivery ofd ON ofd.order_file_id = ofi.id
+            WHERE ofd.id IS NULL
+            """
+        )
 
 
 # -----------------------------
@@ -182,6 +253,236 @@ def finalize_order(order_id: int, summary: str | None = None) -> None:
         )
 
 
+def enqueue_order_telegram_delivery(order_id: int, chat_id_used: str | None = None) -> None:
+    with db_cursor() as (_, cur):
+        cur.execute("SELECT COUNT(*) AS c FROM order_files WHERE order_id=%s", (order_id,))
+        files_total = int((cur.fetchone() or {}).get("c", 0))
+        cur.execute(
+            '''
+            UPDATE orders
+            SET telegram_delivery_status='pending',
+                telegram_files_total=%s,
+                telegram_files_sent=COALESCE(telegram_files_sent, 0),
+                telegram_next_attempt_at=NOW(),
+                telegram_last_error=NULL,
+                telegram_chat_id_used=%s,
+                telegram_delivered_at=NULL,
+                updated_at=NOW()
+            WHERE id=%s
+            ''',
+            (files_total, chat_id_used, order_id),
+        )
+
+        cur.execute(
+            '''
+            INSERT INTO order_file_delivery (order_id, order_file_id, telegram_sent, next_attempt_at)
+            SELECT ofi.order_id, ofi.id, 0, NOW()
+            FROM order_files ofi
+            LEFT JOIN order_file_delivery ofd ON ofd.order_file_id = ofi.id
+            WHERE ofi.order_id=%s AND ofd.id IS NULL
+            ''',
+            (order_id,),
+        )
+
+
+def mark_order_delivery_attempt(order_id: int, chat_id_used: str | None = None) -> None:
+    with db_cursor() as (_, cur):
+        cur.execute(
+            '''
+            UPDATE orders
+            SET telegram_delivery_attempts=telegram_delivery_attempts+1,
+                telegram_last_attempt_at=NOW(),
+                telegram_delivery_status='in_progress',
+                telegram_chat_id_used=COALESCE(%s, telegram_chat_id_used),
+                updated_at=NOW()
+            WHERE id=%s
+            ''',
+            (chat_id_used, order_id),
+        )
+
+
+def mark_order_delivery_text_sent(order_id: int, message_id: int | None, chat_id_used: str | None = None) -> None:
+    with db_cursor() as (_, cur):
+        cur.execute(
+            '''
+            UPDATE orders
+            SET telegram_text_sent=1,
+                telegram_summary_message_id=COALESCE(%s, telegram_summary_message_id),
+                telegram_last_error=NULL,
+                telegram_chat_id_used=COALESCE(%s, telegram_chat_id_used),
+                updated_at=NOW()
+            WHERE id=%s
+            ''',
+            (message_id, chat_id_used, order_id),
+        )
+
+
+def mark_order_file_delivery_attempt(order_file_id: int) -> None:
+    with db_cursor() as (_, cur):
+        cur.execute(
+            '''
+            UPDATE order_file_delivery
+            SET delivery_attempts=delivery_attempts+1,
+                last_attempt_at=NOW(),
+                updated_at=NOW()
+            WHERE order_file_id=%s
+            ''',
+            (order_file_id,),
+        )
+
+
+def mark_order_file_delivered(order_file_id: int, message_id: int | None) -> None:
+    with db_cursor() as (_, cur):
+        cur.execute(
+            '''
+            UPDATE order_file_delivery
+            SET telegram_sent=1,
+                telegram_message_id=%s,
+                next_attempt_at=NULL,
+                last_error=NULL,
+                delivered_at=NOW(),
+                updated_at=NOW()
+            WHERE order_file_id=%s
+            ''',
+            (message_id, order_file_id),
+        )
+
+
+def set_order_file_delivery_error(order_file_id: int, error: str, next_attempt_seconds: int) -> None:
+    with db_cursor() as (_, cur):
+        cur.execute(
+            '''
+            UPDATE order_file_delivery
+            SET telegram_sent=0,
+                last_error=%s,
+                next_attempt_at=DATE_ADD(NOW(), INTERVAL %s SECOND),
+                updated_at=NOW()
+            WHERE order_file_id=%s
+            ''',
+            (error[:2000], next_attempt_seconds, order_file_id),
+        )
+
+
+def set_order_delivery_error(
+    order_id: int,
+    status: str,
+    error: str,
+    next_attempt_seconds: int | None,
+    chat_id_used: str | None = None,
+) -> None:
+    with db_cursor() as (_, cur):
+        if next_attempt_seconds is None:
+            cur.execute(
+                '''
+                UPDATE orders
+                SET telegram_delivery_status=%s,
+                    telegram_last_error=%s,
+                    telegram_next_attempt_at=NULL,
+                    telegram_chat_id_used=COALESCE(%s, telegram_chat_id_used),
+                    updated_at=NOW()
+                WHERE id=%s
+                ''',
+                (status, error[:2000], chat_id_used, order_id),
+            )
+        else:
+            cur.execute(
+                '''
+                UPDATE orders
+                SET telegram_delivery_status=%s,
+                    telegram_last_error=%s,
+                    telegram_next_attempt_at=DATE_ADD(NOW(), INTERVAL %s SECOND),
+                    telegram_chat_id_used=COALESCE(%s, telegram_chat_id_used),
+                    updated_at=NOW()
+                WHERE id=%s
+                ''',
+                (status, error[:2000], next_attempt_seconds, chat_id_used, order_id),
+            )
+
+
+def mark_order_delivery_completed(order_id: int, chat_id_used: str | None = None) -> None:
+    with db_cursor() as (_, cur):
+        cur.execute(
+            "SELECT COUNT(*) AS c FROM order_files WHERE order_id=%s",
+            (order_id,),
+        )
+        total = int((cur.fetchone() or {}).get("c", 0))
+        cur.execute(
+            "SELECT COUNT(*) AS c FROM order_file_delivery WHERE order_id=%s AND telegram_sent=1",
+            (order_id,),
+        )
+        sent = int((cur.fetchone() or {}).get("c", 0))
+        cur.execute(
+            '''
+            UPDATE orders
+            SET telegram_delivery_status='delivered',
+                telegram_files_total=%s,
+                telegram_files_sent=%s,
+                telegram_next_attempt_at=NULL,
+                telegram_last_error=NULL,
+                telegram_delivered_at=NOW(),
+                telegram_chat_id_used=COALESCE(%s, telegram_chat_id_used),
+                updated_at=NOW()
+            WHERE id=%s
+            ''',
+            (total, sent, chat_id_used, order_id),
+        )
+
+
+def refresh_order_delivery_counters(order_id: int) -> None:
+    with db_cursor() as (_, cur):
+        cur.execute("SELECT COUNT(*) AS c FROM order_files WHERE order_id=%s", (order_id,))
+        total = int((cur.fetchone() or {}).get("c", 0))
+        cur.execute("SELECT COUNT(*) AS c FROM order_file_delivery WHERE order_id=%s AND telegram_sent=1", (order_id,))
+        sent = int((cur.fetchone() or {}).get("c", 0))
+        cur.execute(
+            "UPDATE orders SET telegram_files_total=%s, telegram_files_sent=%s, updated_at=NOW() WHERE id=%s",
+            (total, sent, order_id),
+        )
+
+
+def get_pending_telegram_orders(limit: int = 20) -> list[dict[str, Any]]:
+    with db_cursor() as (_, cur):
+        cur.execute(
+            '''
+            SELECT *
+            FROM orders
+            WHERE telegram_delivery_status IN ('pending','retry','in_progress')
+              AND (telegram_next_attempt_at IS NULL OR telegram_next_attempt_at <= NOW())
+            ORDER BY COALESCE(telegram_next_attempt_at, created_at) ASC, id ASC
+            LIMIT %s
+            ''',
+            (limit,),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+
+def get_order_delivery_files(order_id: int) -> list[dict[str, Any]]:
+    with db_cursor() as (_, cur):
+        cur.execute(
+            '''
+            SELECT
+                ofi.id,
+                ofi.order_id,
+                ofi.telegram_file_id,
+                COALESCE(ofi.file_name, ofi.original_name) AS file_name,
+                COALESCE(ofi.file_type, ofi.mime_type) AS file_type,
+                ofd.telegram_sent,
+                ofd.telegram_message_id,
+                ofd.delivery_attempts,
+                ofd.last_attempt_at,
+                ofd.next_attempt_at,
+                ofd.last_error,
+                ofd.delivered_at
+            FROM order_files ofi
+            LEFT JOIN order_file_delivery ofd ON ofd.order_file_id = ofi.id
+            WHERE ofi.order_id=%s
+            ORDER BY ofi.created_at ASC
+            ''',
+            (order_id,),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+
 def list_orders(status: str | None = None, limit: int = 200, offset: int = 0) -> list[dict[str, Any]]:
     with db_cursor() as (_, cur):
         if status:
@@ -285,46 +586,34 @@ def add_order_file(
                 ''',
                 (order_id, telegram_file_id, file_name, file_type),
             )
+        cur.execute(
+            """
+            INSERT INTO order_file_delivery (order_id, order_file_id, telegram_sent, next_attempt_at)
+            SELECT %s, LAST_INSERT_ID(), 0, NOW()
+            ON DUPLICATE KEY UPDATE updated_at=NOW()
+            """,
+            (order_id,),
+        )
 
 
 def list_order_files(order_id: int) -> list[dict[str, Any]]:
     with db_cursor() as (_, cur):
-        try:
-            cur.execute(
-                '''
-                SELECT
-                    id,
-                    order_id,
-                    telegram_file_id,
-                    file_unique_id,
-                    file_name,
-                    file_type,
-                    created_at,
-                    file_name AS original_name,
-                    file_type AS mime_type
-                FROM order_files
-                WHERE order_id=%s
-                ORDER BY created_at DESC
-                ''',
-                (order_id,),
-            )
-        except Exception:
-            cur.execute(
-                '''
-                SELECT
-                    id,
-                    order_id,
-                    telegram_file_id,
-                    NULL AS file_unique_id,
-                    original_name AS file_name,
-                    mime_type AS file_type,
-                    created_at,
-                    original_name,
-                    mime_type
-                FROM order_files
-                WHERE order_id=%s
-                ORDER BY created_at DESC
-                ''',
-                (order_id,),
-            )
+        cur.execute(
+            '''
+            SELECT
+                id,
+                order_id,
+                telegram_file_id,
+                file_unique_id,
+                COALESCE(file_name, original_name) AS file_name,
+                COALESCE(file_type, mime_type) AS file_type,
+                created_at,
+                COALESCE(file_name, original_name) AS original_name,
+                COALESCE(file_type, mime_type) AS mime_type
+            FROM order_files
+            WHERE order_id=%s
+            ORDER BY created_at DESC
+            ''',
+            (order_id,),
+        )
         return [dict(r) for r in cur.fetchall()]
