@@ -19,6 +19,9 @@ class Settings:
     internal_api_key: str = os.getenv("INTERNAL_API_KEY", "")
     internal_api_host: str = os.getenv("INTERNAL_API_HOST", "0.0.0.0")
     internal_api_port: int = int(os.getenv("INTERNAL_API_PORT", "8081"))
+    telegram_delivery_worker_interval_seconds: int = int(os.getenv("TELEGRAM_DELIVERY_WORKER_INTERVAL_SECONDS", "5"))
+    telegram_delivery_retry_base_seconds: int = int(os.getenv("TELEGRAM_DELIVERY_RETRY_BASE_SECONDS", "15"))
+    telegram_delivery_retry_max_seconds: int = int(os.getenv("TELEGRAM_DELIVERY_RETRY_MAX_SECONDS", "1800"))
     admin_panel_password: str = os.getenv("ADMIN_PANEL_PASSWORD", "admin123")
     secret_key: str = os.getenv("SECRET_KEY", "change-me")
 

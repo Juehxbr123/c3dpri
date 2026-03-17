@@ -21,6 +21,28 @@ STATUS_MAP = {
 }
 
 
+TELEGRAM_DELIVERY_FIELDS = [
+    "telegram_delivery_status",
+    "telegram_text_sent",
+    "telegram_files_total",
+    "telegram_files_sent",
+    "telegram_delivery_attempts",
+    "telegram_last_attempt_at",
+    "telegram_next_attempt_at",
+    "telegram_last_error",
+    "telegram_delivered_at",
+    "telegram_chat_id_used",
+    "telegram_summary_message_id",
+]
+
+
+def with_telegram_delivery(order: dict) -> dict:
+    normalized = dict(order)
+    for field in TELEGRAM_DELIVERY_FIELDS:
+        normalized.setdefault(field, None)
+    return normalized
+
+
 class OrderUpdate(BaseModel):
     status: str | None = None
 
@@ -43,9 +65,12 @@ async def get_orders(
             limit = 20
         offset = (page - 1) * limit
         orders = database.get_orders_paginated(limit, offset, status_filter)
+        result = []
         for order in orders:
+            order = with_telegram_delivery(order)
             order["status_label"] = STATUS_MAP.get(order.get("status"), order.get("status"))
-        return orders
+            result.append(order)
+        return result
     except Exception as exc:
         logger.exception("Ошибка получения списка заявок")
         raise HTTPException(status_code=500, detail="Ошибка получения списка заявок") from exc
@@ -65,6 +90,7 @@ async def get_order(order_id: int, payload: dict = Depends(verify_token)):
     order = database.get_order(order_id)
     if not order:
         raise HTTPException(status_code=404, detail="Заявка не найдена")
+    order = with_telegram_delivery(order)
     order["status_label"] = STATUS_MAP.get(order.get("status"), order.get("status"))
     return order
 
@@ -84,7 +110,7 @@ async def update_order(order_id: int, order_update: OrderUpdate, payload: dict =
 
 @router.get("/{order_id}/files")
 async def get_order_files(order_id: int, payload: dict = Depends(verify_token)):
-    files = database.list_order_files(order_id)
+    files = database.get_order_delivery_files(order_id)
     result = []
     async with httpx.AsyncClient(timeout=20) as client:
         for item in files:
@@ -92,7 +118,7 @@ async def get_order_files(order_id: int, payload: dict = Depends(verify_token)):
             try:
                 resp = await client.get(
                     f"https://api.telegram.org/bot{settings.bot_token}/getFile",
-                    params={"file_id": item["telegram_file_id"]},
+                    params={"file_id": item.get("telegram_file_id")},
                 )
                 if resp.status_code == 200:
                     data = (resp.json() or {}).get("result", {}) or {}

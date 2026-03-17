@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import logging
 import mimetypes
 from pathlib import Path
@@ -29,6 +30,10 @@ logger = logging.getLogger("chel3d_bot")
 UPLOADS_DIR = Path("uploads")
 UPLOADS_DIR.mkdir(exist_ok=True)
 MAX_IMAGE_SIZE_BYTES = 10 * 1024 * 1024
+RETRY_BASE_SECONDS = settings.telegram_delivery_retry_base_seconds
+RETRY_MAX_SECONDS = settings.telegram_delivery_retry_max_seconds
+RETRY_WORKER_INTERVAL_SECONDS = settings.telegram_delivery_worker_interval_seconds
+IN_FLIGHT_ORDER_DELIVERIES: set[int] = set()
 
 
 def user_full_name(user: Any) -> str:
@@ -596,10 +601,64 @@ async def go_back(cb: CallbackQuery, state: FSMContext) -> None:
     await render_step(cb, state, prev, from_back=True)
 
 
-async def send_order_to_orders_chat(bot: Bot, order_id: int, summary: str) -> None:
+def parse_orders_chat_id(raw_chat: str) -> tuple[bool, int | str | None, str | None]:
+    cleaned = (raw_chat or "").strip().replace(" ", "")
+    if not cleaned:
+        return False, None, "orders_chat_id is empty"
+    normalized = normalize_chat_id(cleaned)
+    if isinstance(normalized, int):
+        return True, normalized, cleaned
+    if isinstance(normalized, str) and normalized.startswith("@") and len(normalized) > 1:
+        return True, normalized, normalized
+    return False, None, f"invalid orders_chat_id: {cleaned}"
+
+
+def format_delivery_error(exc: Exception) -> tuple[str, bool]:
+    txt = str(exc)
+    lowered = txt.lower()
+    if "forbidden" in lowered or "bot was kicked" in lowered or "not enough rights" in lowered:
+        return f"forbidden: {txt}", False
+    if "chat not found" in lowered or "invalid chat" in lowered:
+        return f"invalid_chat_id: {txt}", False
+    if "timed out" in lowered or "timeout" in lowered:
+        return f"timeout: {txt}", True
+    if "network" in lowered or "connection" in lowered or "temporarily unavailable" in lowered:
+        return f"network: {txt}", True
+    return txt, True
+
+
+def calc_backoff_seconds(attempt: int) -> int:
+    attempt = max(1, int(attempt or 1))
+    return min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * (2 ** (attempt - 1)))
+
+
+async def send_order_to_orders_chat(bot: Bot, order_id: int, summary: str) -> dict[str, Any]:
     raw_chat = get_orders_chat_id()
-    if not raw_chat:
-        return
+    valid_chat, chat_id, chat_for_db = parse_orders_chat_id(raw_chat)
+    logger.info("telegram_delivery chat config order_id=%s raw=%s parsed=%s", order_id, raw_chat, chat_id)
+
+    result: dict[str, Any] = {
+        "ok": False,
+        "text_sent": False,
+        "summary_message_id": None,
+        "files_total": 0,
+        "files_sent_now": 0,
+        "files_sent_total": 0,
+        "files_pending": 0,
+        "error": None,
+        "chat_id": chat_for_db,
+    }
+
+    if not valid_chat:
+        result["error"] = chat_for_db
+        database.set_order_delivery_error(
+            order_id=order_id,
+            status="failed_config",
+            error=str(chat_for_db),
+            next_attempt_seconds=None,
+            chat_id_used=chat_for_db,
+        )
+        return result
 
     contact_block = ""
     order = database.get_order(order_id) if order_id else None
@@ -615,64 +674,211 @@ async def send_order_to_orders_chat(bot: Bot, order_id: int, summary: str) -> No
             f"🔗 tg://user?id={user_id}\n\n"
         )
 
-    chat_id = normalize_chat_id(raw_chat)
+    if order and int(order.get("telegram_text_sent") or 0) == 1:
+        result["ok"] = True
+        result["text_sent"] = True
+        result["summary_message_id"] = order.get("telegram_summary_message_id")
+        return result
+
     try:
-        await bot.send_message(chat_id=chat_id, text=f"🆕 Заявка №{order_id}\n\n{contact_block}{summary}")
-    except Exception:
-        logger.exception("Не удалось отправить заявку в чат заказов")
+        msg = await bot.send_message(chat_id=chat_id, text=f"🆕 Заявка №{order_id}\n\n{contact_block}{summary}")
+        result["ok"] = True
+        result["text_sent"] = True
+        result["summary_message_id"] = msg.message_id
+        logger.info(
+            "telegram_delivery order_id=%s chat_id=%s stage=summary status=sent message_id=%s",
+            order_id,
+            chat_for_db,
+            msg.message_id,
+        )
+    except Exception as exc:
+        err_text, retryable = format_delivery_error(exc)
+        result["error"] = err_text
+        result["ok"] = False
+        logger.exception(
+            "telegram_delivery order_id=%s chat_id=%s stage=summary status=error retryable=%s error=%s",
+            order_id,
+            chat_for_db,
+            retryable,
+            err_text,
+        )
+
+    return result
 
 
-async def forward_order_files_to_orders_chat(bot: Bot, order_id: int) -> None:
+async def forward_order_files_to_orders_chat(bot: Bot, order_id: int) -> dict[str, Any]:
     raw_chat = get_orders_chat_id()
-    if not raw_chat or not order_id:
-        return
+    valid_chat, chat_id, chat_for_db = parse_orders_chat_id(raw_chat)
+    files = database.get_order_delivery_files(order_id)
+    files_total = len(files)
+    files_sent_now = 0
+    files_sent_total = sum(1 for f in files if int(f.get("telegram_sent") or 0) == 1)
 
-    chat_id = normalize_chat_id(raw_chat)
+    result: dict[str, Any] = {
+        "ok": True,
+        "text_sent": True,
+        "summary_message_id": None,
+        "files_total": files_total,
+        "files_sent_now": 0,
+        "files_sent_total": files_sent_total,
+        "files_pending": max(files_total - files_sent_total, 0),
+        "error": None,
+        "chat_id": chat_for_db,
+    }
 
-    try:
-        files = database.list_order_files(order_id)
-    except Exception:
-        logger.exception("Не удалось получить файлы заявки из БД")
-        return
+    if not valid_chat:
+        result["ok"] = False
+        result["error"] = chat_for_db
+        return result
 
-    sent_file_ids: set[str] = set()
-    for item in files or []:
-        tg_file_id = item.get("telegram_file_id") or item.get("file_id")
-        if not tg_file_id or tg_file_id in sent_file_ids:
+    for item in files:
+        order_file_id = int(item.get("id") or 0)
+        if not order_file_id or int(item.get("telegram_sent") or 0) == 1:
             continue
-        sent_file_ids.add(tg_file_id)
 
-        file_type = str(item.get("file_type") or item.get("mime_type") or "").lower()
+        tg_file_id = item.get("telegram_file_id")
+        file_type = str(item.get("file_type") or "").lower()
+        if not tg_file_id:
+            err = "empty telegram_file_id"
+            result["ok"] = False
+            result["error"] = err
+            logger.error(
+                "telegram_delivery order_id=%s chat_id=%s stage=file file_id=%s status=error error=%s",
+                order_id,
+                chat_for_db,
+                order_file_id,
+                err,
+            )
+            continue
+
         try:
             if file_type == "photo" or file_type.startswith("image/"):
-                await bot.send_photo(chat_id=chat_id, photo=tg_file_id, caption=f"📎 Фото к заявке №{order_id}")
+                msg = await bot.send_photo(chat_id=chat_id, photo=tg_file_id, caption=f"📎 Фото к заявке №{order_id}")
             else:
-                await bot.send_document(chat_id=chat_id, document=tg_file_id, caption=f"📎 Файл к заявке №{order_id}")
-        except Exception:
-            logger.exception("Не удалось переслать вложение заявки в чат заказов")
+                msg = await bot.send_document(chat_id=chat_id, document=tg_file_id, caption=f"📎 Файл к заявке №{order_id}")
+            files_sent_now += 1
+            files_sent_total += 1
+            database.mark_order_file_delivered(order_file_id, getattr(msg, "message_id", None))
+            logger.info(
+                "telegram_delivery order_id=%s chat_id=%s stage=file file_id=%s status=sent message_id=%s",
+                order_id,
+                chat_for_db,
+                order_file_id,
+                getattr(msg, "message_id", None),
+            )
+        except Exception as exc:
+            err_text, _ = format_delivery_error(exc)
+            result["ok"] = False
+            result["error"] = err_text
+            logger.exception(
+                "telegram_delivery order_id=%s chat_id=%s stage=file file_id=%s status=error error=%s",
+                order_id,
+                chat_for_db,
+                order_file_id,
+                err_text,
+            )
+
+    result["files_sent_now"] = files_sent_now
+    result["files_sent_total"] = files_sent_total
+    result["files_pending"] = max(files_total - files_sent_total, 0)
+    return result
 
 
-async def forward_file_to_orders_chat(message: Message, order_id: int) -> None:
+async def deliver_order_to_orders_chat(bot: Bot, order_id: int, summary: str) -> dict[str, Any]:
+    order = database.get_order(order_id)
+    attempt = int((order or {}).get("telegram_delivery_attempts") or 0) + 1
     raw_chat = get_orders_chat_id()
-    if not raw_chat:
-        return
-    chat_id = normalize_chat_id(raw_chat)
+    valid_chat, _, chat_for_db = parse_orders_chat_id(raw_chat)
 
+    database.mark_order_delivery_attempt(order_id, chat_for_db)
+    logger.info(
+        "telegram_delivery order_id=%s chat_id=%s stage=finalize attempt=%s status=start",
+        order_id,
+        chat_for_db,
+        attempt,
+    )
+
+    if not valid_chat:
+        database.set_order_delivery_error(order_id, "failed_config", str(chat_for_db), None, chat_for_db)
+        return {
+            "ok": False,
+            "text_sent": False,
+            "summary_message_id": None,
+            "files_total": 0,
+            "files_sent_now": 0,
+            "files_sent_total": 0,
+            "files_pending": 0,
+            "error": str(chat_for_db),
+            "chat_id": chat_for_db,
+        }
+
+    summary_res = await send_order_to_orders_chat(bot, order_id, summary)
+    if summary_res.get("text_sent"):
+        database.mark_order_delivery_text_sent(order_id, summary_res.get("summary_message_id"), chat_for_db)
+
+    if not summary_res.get("ok"):
+        err = str(summary_res.get("error") or "summary_send_failed")
+        _, retryable = format_delivery_error(Exception(err))
+        status = "retry" if retryable else "failed"
+        next_attempt = calc_backoff_seconds(attempt) if retryable else None
+        database.set_order_delivery_error(order_id, status, err, next_attempt, chat_for_db)
+        return summary_res
+
+    files = database.get_order_delivery_files(order_id)
+    for f in files:
+        if int(f.get("telegram_sent") or 0) != 1:
+            database.mark_order_file_delivery_attempt(int(f.get("id") or 0))
+
+    files_res = await forward_order_files_to_orders_chat(bot, order_id)
+    database.refresh_order_delivery_counters(order_id)
+
+    if files_res.get("ok") and int(files_res.get("files_pending") or 0) == 0:
+        database.mark_order_delivery_completed(order_id, chat_for_db)
+        logger.info(
+            "telegram_delivery order_id=%s chat_id=%s stage=finalize attempt=%s status=delivered",
+            order_id,
+            chat_for_db,
+            attempt,
+        )
+        files_res["ok"] = True
+        return files_res
+
+    err = str(files_res.get("error") or "files_send_failed")
+    _, retryable = format_delivery_error(Exception(err))
+    status = "retry" if retryable else "failed"
+    next_attempt = calc_backoff_seconds(attempt) if retryable else None
+    database.set_order_delivery_error(order_id, status, err, next_attempt, chat_for_db)
+
+    for f in database.get_order_delivery_files(order_id):
+        if int(f.get("telegram_sent") or 0) == 0:
+            delay = calc_backoff_seconds(int(f.get("delivery_attempts") or 1))
+            database.set_order_file_delivery_error(int(f.get("id") or 0), err, delay)
+
+    return files_res
+
+
+async def try_deliver_order_once(bot: Bot, order_id: int, summary: str) -> dict[str, Any]:
+    if order_id in IN_FLIGHT_ORDER_DELIVERIES:
+        return {"ok": False, "error": "delivery_in_progress", "chat_id": None}
+    IN_FLIGHT_ORDER_DELIVERIES.add(order_id)
     try:
-        if message.photo:
-            await message.bot.send_photo(
-                chat_id=chat_id,
-                photo=message.photo[-1].file_id,
-                caption=f"📎 Фото к заявке №{order_id}",
-            )
-        elif message.document:
-            await message.bot.send_document(
-                chat_id=chat_id,
-                document=message.document.file_id,
-                caption=f"📎 Файл к заявке №{order_id}",
-            )
-    except Exception:
-        logger.exception("Не удалось переслать файл в чат заказов")
+        return await deliver_order_to_orders_chat(bot, order_id, summary)
+    finally:
+        IN_FLIGHT_ORDER_DELIVERIES.discard(order_id)
+
+
+async def telegram_delivery_worker(bot: Bot) -> None:
+    while True:
+        try:
+            pending = database.get_pending_telegram_orders(limit=20)
+            for order in pending:
+                order_id = int(order.get("id") or 0)
+                if not order_id:
+                    continue
+                await try_deliver_order_once(bot, order_id, str(order.get("summary") or ""))
+        except Exception:
+            logger.exception("telegram_delivery worker tick failed")
+        await asyncio.sleep(RETRY_WORKER_INTERVAL_SECONDS)
 
 
 async def submit_order(message: Message, state: FSMContext) -> None:
@@ -683,9 +889,14 @@ async def submit_order(message: Message, state: FSMContext) -> None:
 
     if order_id:
         database.finalize_order(order_id, summary)
-
-    await send_order_to_orders_chat(message.bot, order_id, summary)
-    await forward_order_files_to_orders_chat(message.bot, order_id)
+        database.enqueue_order_telegram_delivery(order_id, get_orders_chat_id())
+        result = await try_deliver_order_once(message.bot, order_id, summary)
+        if not result.get("ok"):
+            logger.warning(
+                "telegram_delivery order_id=%s stage=finalize status=queued_for_retry error=%s",
+                order_id,
+                result.get("error"),
+            )
 
     ok_text = get_cfg("text_submit_ok", "✅ Заявка отправлена! Менеджер скоро напишет вам в этот чат.")
     await send_step(message, ok_text, kb([nav_row(include_back=False)]))
@@ -903,7 +1114,7 @@ async def start_internal_api(bot: Bot) -> web.AppRunner:
 
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, host="0.0.0.0", port=8081)
+    site = web.TCPSite(runner, host=settings.internal_api_host, port=settings.internal_api_port)
     await site.start()
     return runner
 
@@ -928,10 +1139,14 @@ async def main() -> None:
     )
 
     runner = await start_internal_api(bot)
+    delivery_task = asyncio.create_task(telegram_delivery_worker(bot))
 
     try:
         await dp.start_polling(bot)
     finally:
+        delivery_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await delivery_task
         await runner.cleanup()
 
 
