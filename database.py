@@ -56,30 +56,64 @@ def init_db_if_needed() -> None:
     run_migrations()
 
 
+def _column_exists(cur, table_name: str, column_name: str) -> bool:
+    cur.execute(
+        """
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = DATABASE() AND table_name = %s AND column_name = %s
+        LIMIT 1
+        """,
+        (table_name, column_name),
+    )
+    return cur.fetchone() is not None
+
+
+def _index_exists(cur, table_name: str, index_name: str) -> bool:
+    cur.execute(
+        """
+        SELECT 1
+        FROM information_schema.statistics
+        WHERE table_schema = DATABASE() AND table_name = %s AND index_name = %s
+        LIMIT 1
+        """,
+        (table_name, index_name),
+    )
+    return cur.fetchone() is not None
+
+
+def _add_column_if_missing(cur, table_name: str, column_name: str, definition_sql: str) -> None:
+    if _column_exists(cur, table_name, column_name):
+        return
+    cur.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition_sql}")
+
+
 def run_migrations() -> None:
     with db_cursor() as (_, cur):
         # Orders delivery columns
-        cur.execute(
-            """
-            ALTER TABLE orders
-            ADD COLUMN IF NOT EXISTS telegram_delivery_status VARCHAR(32) NOT NULL DEFAULT 'pending' AFTER order_payload,
-            ADD COLUMN IF NOT EXISTS telegram_text_sent TINYINT(1) NOT NULL DEFAULT 0 AFTER telegram_delivery_status,
-            ADD COLUMN IF NOT EXISTS telegram_files_total INT NOT NULL DEFAULT 0 AFTER telegram_text_sent,
-            ADD COLUMN IF NOT EXISTS telegram_files_sent INT NOT NULL DEFAULT 0 AFTER telegram_files_total,
-            ADD COLUMN IF NOT EXISTS telegram_delivery_attempts INT NOT NULL DEFAULT 0 AFTER telegram_files_sent,
-            ADD COLUMN IF NOT EXISTS telegram_last_attempt_at DATETIME NULL AFTER telegram_delivery_attempts,
-            ADD COLUMN IF NOT EXISTS telegram_next_attempt_at DATETIME NULL AFTER telegram_last_attempt_at,
-            ADD COLUMN IF NOT EXISTS telegram_last_error TEXT NULL AFTER telegram_next_attempt_at,
-            ADD COLUMN IF NOT EXISTS telegram_delivered_at DATETIME NULL AFTER telegram_last_error,
-            ADD COLUMN IF NOT EXISTS telegram_chat_id_used VARCHAR(255) NULL AFTER telegram_delivered_at,
-            ADD COLUMN IF NOT EXISTS telegram_summary_message_id BIGINT NULL AFTER telegram_chat_id_used,
-            ADD KEY IF NOT EXISTS idx_orders_tg_delivery (telegram_delivery_status, telegram_next_attempt_at)
-            """
-        )
+        for table_name, column_name, definition_sql in [
+            ("orders", "telegram_delivery_status", "VARCHAR(32) NOT NULL DEFAULT 'pending' AFTER order_payload"),
+            ("orders", "telegram_text_sent", "TINYINT(1) NOT NULL DEFAULT 0 AFTER telegram_delivery_status"),
+            ("orders", "telegram_files_total", "INT NOT NULL DEFAULT 0 AFTER telegram_text_sent"),
+            ("orders", "telegram_files_sent", "INT NOT NULL DEFAULT 0 AFTER telegram_files_total"),
+            ("orders", "telegram_delivery_attempts", "INT NOT NULL DEFAULT 0 AFTER telegram_files_sent"),
+            ("orders", "telegram_last_attempt_at", "DATETIME NULL AFTER telegram_delivery_attempts"),
+            ("orders", "telegram_next_attempt_at", "DATETIME NULL AFTER telegram_last_attempt_at"),
+            ("orders", "telegram_last_error", "TEXT NULL AFTER telegram_next_attempt_at"),
+            ("orders", "telegram_delivered_at", "DATETIME NULL AFTER telegram_last_error"),
+            ("orders", "telegram_chat_id_used", "VARCHAR(255) NULL AFTER telegram_delivered_at"),
+            ("orders", "telegram_summary_message_id", "BIGINT NULL AFTER telegram_chat_id_used"),
+            ("order_files", "file_name", "VARCHAR(255) NULL"),
+            ("order_files", "file_type", "VARCHAR(255) NULL"),
+        ]:
+            _add_column_if_missing(cur, table_name, column_name, definition_sql)
+
+        if not _index_exists(cur, "orders", "idx_orders_tg_delivery"):
+            cur.execute(
+                "ALTER TABLE orders ADD KEY idx_orders_tg_delivery (telegram_delivery_status, telegram_next_attempt_at)"
+            )
 
         # Keep legacy/new order_files columns aligned
-        cur.execute("ALTER TABLE order_files ADD COLUMN IF NOT EXISTS file_name VARCHAR(255) NULL")
-        cur.execute("ALTER TABLE order_files ADD COLUMN IF NOT EXISTS file_type VARCHAR(255) NULL")
         cur.execute(
             """
             UPDATE order_files
